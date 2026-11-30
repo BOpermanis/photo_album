@@ -1178,6 +1178,66 @@ function loadVisNetwork() {
   return _visLoader;
 }
 
+// Node positions and the viewport are cached, so re-opening Relations shows the
+// exact same map instead of a fresh layout. New relations only add edges, which
+// never move anything; genuinely new people are seeded next to their neighbours
+// and settled with everything else pinned.
+const REL_LAYOUT_KEY = "relations.layout.v1";
+function loadRelLayout() {
+  try {
+    const raw = localStorage.getItem(REL_LAYOUT_KEY);
+    if (!raw) return null;
+    const v = JSON.parse(raw);
+    return v && v.positions ? v : null;
+  } catch (e) {
+    return null;
+  }
+}
+function saveRelLayout(network) {
+  try {
+    const positions = {};
+    for (const [id, p] of Object.entries(network.getPositions())) {
+      positions[id] = { x: Math.round(p.x), y: Math.round(p.y) };
+    }
+    const vp = network.getViewPosition();
+    localStorage.setItem(
+      REL_LAYOUT_KEY,
+      JSON.stringify({
+        positions,
+        viewport: { x: vp.x, y: vp.y, scale: network.getScale() },
+      })
+    );
+  } catch (e) {
+    /* quota / private mode: the graph just lays out fresh next time */
+  }
+}
+function clearRelLayout() {
+  try {
+    localStorage.removeItem(REL_LAYOUT_KEY);
+  } catch (e) {}
+}
+
+// Which edge kinds are shown is a separate preference from the layout: it
+// survives a Re-layout, and unlike physics it is restored as you left it.
+const REL_FILTER_KEY = "relations.filters.v1";
+function loadRelFilters() {
+  const shown = { family: true, together: true };
+  try {
+    const raw = localStorage.getItem(REL_FILTER_KEY);
+    if (raw) {
+      const v = JSON.parse(raw) || {};
+      if (typeof v.family === "boolean") shown.family = v.family;
+      if (typeof v.together === "boolean") shown.together = v.together;
+    }
+  } catch (e) {}
+  return shown;
+}
+function saveRelFilters(shown) {
+  try {
+    localStorage.setItem(REL_FILTER_KEY, JSON.stringify(shown));
+  } catch (e) {}
+}
+
 async function viewRelations() {
   const view = el(`
     <div class="relations-view">
@@ -1187,6 +1247,7 @@ async function viewRelations() {
         <button class="chip active" data-toggle="together">Seen together</button>
         <button class="chip active" data-toggle="physics">Physics</button>
         <button class="chip" data-act="fit">Fit</button>
+        <button class="chip" data-act="relayout" title="Throw the saved layout away and arrange the graph from scratch">Re-layout</button>
         <button class="chip" data-act="deduce" title="Infer relations that logically follow from the ones you entered">✨ Auto-deduce relations</button>
         <span class="muted" data-role="deduce-status"></span>
         <span class="editor-spacer"></span>
@@ -1224,23 +1285,37 @@ async function viewRelations() {
   const panel = css.getPropertyValue("--panel-2").trim() || "#20242d";
   const border = css.getPropertyValue("--border").trim() || "#2a2f3a";
 
-  const nodes = new vis.DataSet(
-    data.nodes.map((n) => ({
-      id: n.id,
-      label: n.label,
-      value: Math.max(1, n.photo_count),
-      title: n.ghost
-        ? "Unlinked name"
-        : `${n.photo_count} photo(s)`,
-      shape: "dot",
-      color: n.ghost
-        ? { background: panel, border: muted }
-        : { background: accent, border: text },
-      borderWidth: n.ghost ? 1 : 2,
-      shapeProperties: { borderDashes: n.ghost ? [4, 3] : false },
-      font: { color: text },
-    }))
-  );
+  const layout = loadRelLayout();
+  const savedPos = (layout && layout.positions) || {};
+  const nodeDefs = data.nodes.map((n) => ({
+    id: n.id,
+    label: n.label,
+    value: Math.max(1, n.photo_count),
+    title: n.ghost
+      ? "Unlinked name"
+      : `${n.photo_count} photo(s)`,
+    shape: "dot",
+    color: n.ghost
+      ? { background: panel, border: muted }
+      : { background: accent, border: text },
+    borderWidth: n.ghost ? 1 : 2,
+    shapeProperties: { borderDashes: n.ghost ? [4, 3] : false },
+    font: { color: text },
+  }));
+  const freshIds = [];
+  for (const n of nodeDefs) {
+    const p = savedPos[String(n.id)];
+    if (p) {
+      n.x = p.x;
+      n.y = p.y;
+    } else {
+      freshIds.push(n.id);
+    }
+  }
+  // Only trust the cache when it actually covers part of this graph.
+  const restored = nodeDefs.length > 0 && freshIds.length < nodeDefs.length;
+  const hasFresh = restored && freshIds.length > 0;
+  const nodes = new vis.DataSet(nodeDefs);
 
   const familyEdges = data.family_edges.map((e, i) => ({
     id: `f${i}`,
@@ -1271,14 +1346,53 @@ async function viewRelations() {
     smooth: false,
   }));
 
+  // Place brand-new people next to whoever they are linked to, so the rest of
+  // the map does not have to shift to make room for them.
+  if (hasFresh) {
+    const neighbours = new Map();
+    for (const e of [...familyEdges, ...togetherEdges]) {
+      for (const [a, b] of [
+        [e.from, e.to],
+        [e.to, e.from],
+      ]) {
+        if (!neighbours.has(a)) neighbours.set(a, []);
+        neighbours.get(a).push(b);
+      }
+    }
+    for (const id of freshIds) {
+      const pts = (neighbours.get(id) || [])
+        .map((nb) => savedPos[String(nb)])
+        .filter(Boolean);
+      if (!pts.length) continue;
+      const cx = pts.reduce((sum, p) => sum + p.x, 0) / pts.length;
+      const cy = pts.reduce((sum, p) => sum + p.y, 0) / pts.length;
+      nodes.update({
+        id,
+        x: cx + (Math.random() - 0.5) * 80,
+        y: cy + (Math.random() - 0.5) * 80,
+      });
+    }
+    // Pin the known people while physics settles the new ones in.
+    for (const n of nodeDefs) {
+      if (savedPos[String(n.id)]) {
+        nodes.update({ id: n.id, fixed: { x: true, y: true } });
+      }
+    }
+  }
+
   const edges = new vis.DataSet();
-  const shown = { family: true, together: true };
+  const shown = loadRelFilters();
   function syncEdges() {
     edges.clear();
     if (shown.family) edges.add(familyEdges);
     if (shown.together) edges.add(togetherEdges);
   }
   syncEdges();
+  for (const kind of ["family", "together"]) {
+    view
+      .querySelector(`[data-toggle="${kind}"]`)
+      .classList.toggle("active", shown[kind]);
+  }
 
   const network = new vis.Network(
     canvas,
@@ -1290,12 +1404,46 @@ async function viewRelations() {
       edges: { selectionWidth: 2 },
       interaction: { hover: true, tooltipDelay: 120, multiselect: true },
       physics: {
-        enabled: true,
+        enabled: !restored || hasFresh,
         barnesHut: { gravitationalConstant: -3000, springLength: 140 },
         stabilization: { iterations: 200 },
       },
     }
   );
+
+  const physicsBtn = view.querySelector('[data-toggle="physics"]');
+  physicsBtn.classList.toggle("active", !restored || hasFresh);
+
+  function restoreViewport() {
+    const vp = layout && layout.viewport;
+    if (vp) network.moveTo({ position: { x: vp.x, y: vp.y }, scale: vp.scale });
+    else network.fit();
+  }
+
+  let saveTimer = null;
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      if (view.isConnected) saveRelLayout(network);
+    }, 400);
+  }
+
+  if (restored) {
+    restoreViewport();
+    if (hasFresh) {
+      network.once("stabilizationIterationsDone", () => {
+        network.setOptions({ physics: { enabled: false } });
+        physicsBtn.classList.remove("active");
+        for (const n of nodeDefs) nodes.update({ id: n.id, fixed: false });
+        restoreViewport();
+        saveRelLayout(network);
+      });
+    }
+  } else {
+    network.once("stabilizationIterationsDone", () => saveRelLayout(network));
+  }
+  network.on("dragEnd", scheduleSave);
+  network.on("zoom", scheduleSave);
 
   network.on("click", (params) => {
     const nodeId = params.nodes[0];
@@ -1368,16 +1516,24 @@ async function viewRelations() {
       btn.classList.toggle("active", on);
       if (kind === "physics") {
         network.setOptions({ physics: { enabled: on } });
+        if (!on) scheduleSave();
       } else {
         shown[kind] = on;
+        saveRelFilters(shown);
         syncEdges();
       }
     });
   });
 
-  view
-    .querySelector('[data-act="fit"]')
-    .addEventListener("click", () => network.fit({ animation: true }));
+  view.querySelector('[data-act="fit"]').addEventListener("click", () => {
+    network.once("animationFinished", scheduleSave);
+    network.fit({ animation: true });
+  });
+
+  view.querySelector('[data-act="relayout"]').addEventListener("click", () => {
+    clearRelLayout();
+    viewRelations();
+  });
 
   view
     .querySelector('[data-act="deduce"]')
@@ -1386,6 +1542,7 @@ async function viewRelations() {
       const status = view.querySelector('[data-role="deduce-status"]');
       btn.disabled = true;
       status.textContent = "Deducing…";
+      saveRelLayout(network);
       try {
         const res = await postJSON(`/api/relations/deduce`, {});
         await viewRelations();
