@@ -1089,6 +1089,30 @@ function foldText(s) {
     .toLowerCase();
 }
 
+// People sort order, shared by #/people and the person page's Prev/Next nav so
+// both walk the list in the same order. Persisted across views and reloads.
+const PEOPLE_SORT_KEY = "peopleSort";
+
+function getPeopleSort() {
+  return localStorage.getItem(PEOPLE_SORT_KEY) === "photos" ? "photos" : "name";
+}
+
+function setPeopleSort(mode) {
+  localStorage.setItem(PEOPLE_SORT_KEY, mode === "photos" ? "photos" : "name");
+}
+
+// Sorted copy of the /api/persons list (which arrives ordered by name).
+function sortPersons(persons, mode = getPeopleSort()) {
+  const byName = (a, b) => a.name.localeCompare(b.name);
+  const out = persons.slice();
+  out.sort(
+    mode === "photos"
+      ? (a, b) => b.photo_count - a.photo_count || byName(a, b)
+      : byName
+  );
+  return out;
+}
+
 async function viewPeople() {
   const view = el(`
     <div>
@@ -1096,6 +1120,8 @@ async function viewPeople() {
       <div class="toolbar">
         <input type="text" id="peopleFilter" class="people-filter"
                placeholder="Filter by name…" autocomplete="off" />
+        <button class="chip" data-sort="name">A–Z</button>
+        <button class="chip" data-sort="photos">Most photos</button>
         <span class="muted" id="peopleCount"></span>
       </div>
       <div class="people-list" id="peopleList"></div>
@@ -1126,11 +1152,29 @@ async function viewPeople() {
       `<div class="person-row"><span>${esc(p.name)}</span><span class="muted">${p.photo_count} photo(s)</span></div>`
     );
     row.addEventListener("click", () => (location.hash = `#/person/${p.id}`));
-    list.appendChild(row);
-    return { row, key: foldText(p.name) };
+    return { row, person: p, key: foldText(p.name) };
   });
   const noMatch = el(`<div class="empty" hidden>No matching people.</div>`);
-  list.appendChild(noMatch);
+
+  const sortBtns = [...view.querySelectorAll("[data-sort]")];
+  function applySort() {
+    const mode = getPeopleSort();
+    for (const b of sortBtns)
+      b.classList.toggle("active", b.dataset.sort === mode);
+    const rank = new Map(
+      sortPersons(persons, mode).map((p, i) => [p.id, i])
+    );
+    rows.sort((a, b) => rank.get(a.person.id) - rank.get(b.person.id));
+    for (const r of rows) list.appendChild(r.row);
+    list.appendChild(noMatch);
+  }
+  for (const b of sortBtns) {
+    b.addEventListener("click", () => {
+      setPeopleSort(b.dataset.sort);
+      applySort();
+    });
+  }
+  applySort();
 
   const label = (n) => `${n} ${n === 1 ? "person" : "people"}`;
   function applyFilter() {
@@ -1625,7 +1669,7 @@ async function viewPerson(id) {
   const others = persons.persons.filter((p) => p.id !== detail.id);
   const presets = detail.relation_presets || [];
 
-  setupPersonNav(view, persons.persons, detail.id);
+  setupPersonNav(view, sortPersons(persons.persons), detail.id);
   setName();
   renderEditor();
   renderPhotos();
