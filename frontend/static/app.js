@@ -1081,31 +1081,81 @@ async function openAdjustEditor(id, onDone) {
 }
 
 // --------------------------- People ---------------------------
+// Lowercase and strip diacritics, so "jurmala" matches "Jūrmala".
+function foldText(s) {
+  return (s || "")
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase();
+}
+
 async function viewPeople() {
   const view = el(`
     <div>
       <h1>People</h1>
+      <div class="toolbar">
+        <input type="text" id="peopleFilter" class="people-filter"
+               placeholder="Filter by name…" autocomplete="off" />
+        <span class="muted" id="peopleCount"></span>
+      </div>
       <div class="people-list" id="peopleList"></div>
     </div>
   `);
   setView(view);
   const list = view.querySelector("#peopleList");
+  const toolbar = view.querySelector(".toolbar");
+  const filter = view.querySelector("#peopleFilter");
+  const count = view.querySelector("#peopleCount");
+
+  let persons;
   try {
-    const { persons } = await getJSON(`/api/persons`);
-    if (!persons.length) {
-      list.appendChild(el(`<div class="empty">No people tagged yet.</div>`));
-      return;
-    }
-    for (const p of persons) {
-      const row = el(
-        `<div class="person-row"><span>${esc(p.name)}</span><span class="muted">${p.photo_count} photo(s)</span></div>`
-      );
-      row.addEventListener("click", () => (location.hash = `#/person/${p.id}`));
-      list.appendChild(row);
-    }
+    ({ persons } = await getJSON(`/api/persons`));
   } catch (e) {
+    toolbar.remove();
     list.appendChild(el(`<div class="empty">${esc(e.message)}</div>`));
+    return;
   }
+  if (!persons.length) {
+    toolbar.remove();
+    list.appendChild(el(`<div class="empty">No people tagged yet.</div>`));
+    return;
+  }
+
+  const rows = persons.map((p) => {
+    const row = el(
+      `<div class="person-row"><span>${esc(p.name)}</span><span class="muted">${p.photo_count} photo(s)</span></div>`
+    );
+    row.addEventListener("click", () => (location.hash = `#/person/${p.id}`));
+    list.appendChild(row);
+    return { row, key: foldText(p.name) };
+  });
+  const noMatch = el(`<div class="empty" hidden>No matching people.</div>`);
+  list.appendChild(noMatch);
+
+  const label = (n) => `${n} ${n === 1 ? "person" : "people"}`;
+  function applyFilter() {
+    const q = foldText(filter.value.trim());
+    let shown = 0;
+    for (const r of rows) {
+      const hit = !q || r.key.includes(q);
+      r.row.hidden = !hit;
+      if (hit) shown++;
+    }
+    noMatch.hidden = shown > 0;
+    count.textContent = q
+      ? `${shown} of ${label(rows.length)}`
+      : label(rows.length);
+  }
+
+  filter.addEventListener("input", applyFilter);
+  filter.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && filter.value) {
+      filter.value = "";
+      applyFilter();
+    }
+  });
+  applyFilter();
+  filter.focus();
 }
 
 // --------------------------- Relations ---------------------------

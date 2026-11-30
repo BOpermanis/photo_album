@@ -539,6 +539,8 @@ input[type="text"] {
   cursor: pointer;
 }
 .person-row:hover { border-color: var(--accent); }
+.person-row[hidden] { display: none; }
+.people-filter { max-width: 280px; }
 
 .empty {
   text-align: center;
