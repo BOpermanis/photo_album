@@ -26,6 +26,7 @@ from .models import (
     Job,
     Person,
     PersonName,
+    PersonPhotoOrder,
     PersonProfession,
     PersonRelation,
     Photo,
@@ -978,6 +979,53 @@ def update_person(
         timeline.refresh(session)
     session.refresh(person)
     return _person_detail(session, person)
+
+
+@app.delete("/api/persons/{person_id}")
+def delete_person(person_id: int, session: Session = Depends(get_session)):
+    """Remove a person everywhere: their names, professions, relations (in both
+    directions), timeline order rows, and the person row itself. Faces tagged
+    with them are kept but untagged and dropped from the recognition index, so
+    the detection work on those photos survives."""
+    person = session.get(Person, person_id)
+    if not person:
+        raise HTTPException(status_code=404, detail="Person not found")
+
+    faces = session.exec(select(Face).where(Face.person_id == person_id)).all()
+    ref_ids = [f.id for f in faces]
+    for face in faces:
+        face.person_id = None
+        session.add(face)
+
+    for row in session.exec(
+        select(PersonName).where(PersonName.person_id == person_id)
+    ).all():
+        session.delete(row)
+    for row in session.exec(
+        select(PersonProfession).where(PersonProfession.person_id == person_id)
+    ).all():
+        session.delete(row)
+    for row in session.exec(
+        select(PersonRelation).where(PersonRelation.person_id == person_id)
+    ).all():
+        session.delete(row)
+    # Relations other people hold that point at this person would otherwise
+    # dangle (the FK column is nullable but the name would be lost).
+    for row in session.exec(
+        select(PersonRelation).where(PersonRelation.related_person_id == person_id)
+    ).all():
+        session.delete(row)
+    for row in session.exec(
+        select(PersonPhotoOrder).where(PersonPhotoOrder.person_id == person_id)
+    ).all():
+        session.delete(row)
+
+    session.delete(person)
+    session.commit()
+    for face_id in ref_ids:
+        recognize.remove(face_id)
+    timeline.refresh(session)
+    return {"status": "deleted", "id": person_id, "untagged_faces": len(ref_ids)}
 
 
 @app.get("/api/persons/{person_id}/photos")

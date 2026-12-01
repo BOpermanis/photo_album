@@ -44,9 +44,11 @@ function esc(s) {
   );
 }
 
-// Danger confirmation: the user must type "delete" before the action proceeds.
+// Danger confirmation: the user must type the confirmation word (default
+// "delete", matched case-insensitively; pass an upper-case word such as
+// "DELETE" to require the exact casing) before the action proceeds.
 // Resolves true when confirmed, false when cancelled/dismissed.
-function confirmDelete(message) {
+function confirmDelete(message, word = "delete") {
   return new Promise((resolve) => {
     const overlay = el(`
       <div class="editor-overlay">
@@ -55,8 +57,8 @@ function confirmDelete(message) {
             <strong>Confirm deletion</strong>
             <span class="muted">${esc(message)}</span>
           </div>
-          <label class="muted">Type <strong>delete</strong> to confirm.</label>
-          <input type="text" class="confirm-input" placeholder="delete" autocomplete="off" />
+          <label class="muted">Type <strong>${esc(word)}</strong> to confirm.</label>
+          <input type="text" class="confirm-input" placeholder="${esc(word)}" autocomplete="off" />
           <div class="editor-tools">
             <span class="editor-spacer"></span>
             <button class="secondary" data-act="cancel">Cancel</button>
@@ -68,7 +70,13 @@ function confirmDelete(message) {
     document.body.appendChild(overlay);
     const input = overlay.querySelector(".confirm-input");
     const confirmBtn = overlay.querySelector('[data-act="confirm"]');
-    const matches = () => input.value.trim().toLowerCase() === "delete";
+    // An upper-case word (e.g. "DELETE") demands the exact casing; a plain
+    // lower-case one stays forgiving.
+    const strict = word !== word.toLowerCase();
+    const matches = () =>
+      strict
+        ? input.value.trim() === word
+        : input.value.trim().toLowerCase() === word.toLowerCase();
     const done = (result) => {
       document.removeEventListener("keydown", onKey);
       overlay.remove();
@@ -1832,8 +1840,10 @@ async function viewPerson(id) {
     const bar = el(`<div class="editor-tools">
       <span class="muted" id="saveStatus"></span>
       <span class="editor-spacer"></span>
+      <button class="danger" id="deleteBtn">🗑 Delete person</button>
       <button class="primary" id="saveBtn">Save changes</button></div>`);
     bar.querySelector("#saveBtn").addEventListener("click", save);
+    bar.querySelector("#deleteBtn").addEventListener("click", deletePerson);
     form.appendChild(bar);
 
     editorWrap.appendChild(form);
@@ -1844,6 +1854,25 @@ async function viewPerson(id) {
     if (!v) return null;
     const n = parseInt(v, 10);
     return Number.isNaN(n) ? null : n;
+  }
+
+  async function deletePerson() {
+    const name = detail.display_name || "(unnamed)";
+    const count = photoData && photoData.photos ? photoData.photos.length : 0;
+    const ok = await confirmDelete(
+      `Delete “${name}” everywhere? Their ${count} tagged photo(s) stay, but the ` +
+        `tags, relations and all details are removed. This cannot be undone.`,
+      "DELETE"
+    );
+    if (!ok) return;
+    const status = view.querySelector("#saveStatus");
+    status.textContent = "Deleting…";
+    try {
+      await del(`/api/persons/${id}`);
+      location.hash = "#/people";
+    } catch (e) {
+      status.textContent = "Error: " + e.message;
+    }
   }
 
   async function save() {
